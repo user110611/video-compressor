@@ -1,0 +1,45 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Проверка синтаксиса
+        shell: powershell
+        run: |
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile("$PWD\VideoCompressor.ps1", [ref]$null, [ref]$errors)
+          if ($errors) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }
+
+      - name: Сборка архива
+        shell: powershell
+        run: |
+          $name = "VideoCompressor-$($env:GITHUB_REF_NAME -replace '^refs/.*/','')"
+          if ($env:GITHUB_REF_TYPE -ne 'tag') { $name = "VideoCompressor-dev" }
+          New-Item -ItemType Directory -Force -Path dist\pkg | Out-Null
+          Copy-Item VideoCompressor.ps1, Run-VideoCompressor.bat, README.md, LICENSE dist\pkg\
+          Compress-Archive -Path dist\pkg\* -DestinationPath "dist\$name.zip" -Force
+          "ASSET=dist\$name.zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VideoCompressor
+          path: ${{ env.ASSET }}
+
+      - name: Публикация релиза
+        if: github.ref_type == 'tag'
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME $env:ASSET --title "Video Compressor $env:GITHUB_REF_NAME" --generate-notes

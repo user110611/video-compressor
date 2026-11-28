@@ -1,0 +1,7 @@
+VideoCompressor.settings.json
+compressed/
+dist/
+*.mp4
+*.mkv
+ffmpeg.exe
+ffprobe.exe

@@ -24,7 +24,7 @@ Write-Host "ffmpeg: $ffmpeg"
 
 # ---------- Воркер (выполняется в отдельных потоках) ----------
 $workerText = {
-    param($q, $logq, $state, $mode, $ffmpeg, $ffprobe, $outRoot, $gpuCq, $cpuCrf, $threads, $preset, $scaleH, $fpsT)
+    param($q, $logq, $state, $mode, $ffmpeg, $ffprobe, $outRoot, $gpuCq, $cpuCrf, $threads, $preset, $scaleH, $fpsT, $replace)
     $item = $null
     while (-not $state.Cancel -and $q.TryDequeue([ref]$item)) {
         $p = $item.Path; $idx = $p   # ключ строки в списке = путь к файлу
@@ -37,11 +37,27 @@ $workerText = {
         if ($skip) { continue }
         $name   = [IO.Path]::GetFileNameWithoutExtension($p)
         $srcDir = [IO.Path]::GetDirectoryName($p)
-        $dir = if ($outRoot) { $outRoot } else { Join-Path $srcDir 'compressed' }
-        if ([IO.Path]::GetFullPath($dir).TrimEnd('\') -ieq $srcDir.TrimEnd('\')) { $dir = Join-Path $srcDir 'compressed' }
-        New-Item -ItemType Directory -Force -Path $dir | Out-Null
-        $dst = Join-Path $dir ($name + '.mp4')
-        if (Test-Path $dst) { $logq.Enqueue("S|$idx|Пропущен (уже есть)"); $logq.Enqueue("L|Пропущен (уже есть): $name.mp4"); $logq.Enqueue("F|$idx"); continue }
+        if ($replace) {
+            # замена оригинала: кодируем во временный файл рядом, после успеха подменяем
+            $final = Join-Path $srcDir ($name + '.mp4')
+            $dst   = Join-Path $srcDir ($name + '.vc_tmp.mp4')
+            if ($p -ine $final -and (Test-Path -LiteralPath $final)) {
+                $logq.Enqueue("S|$idx|Пропущен (есть $name.mp4)"); $logq.Enqueue("L|Пропущен: рядом уже есть $name.mp4"); $logq.Enqueue("F|$idx"); continue
+            }
+            if ($ffprobe) {
+                $mark = ''
+                try { $mark = [string](& $ffprobe -v error -show_entries format_tags=comment -of csv=p=0 $p 2>$null | Select-Object -First 1) } catch {}
+                if ($mark -like '*VideoCompressor*') {
+                    $logq.Enqueue("S|$idx|Пропущен (уже ужат)"); $logq.Enqueue("L|Пропущен: уже ужат ранее: $name"); $logq.Enqueue("F|$idx"); continue
+                }
+            }
+        } else {
+            $dir = if ($outRoot) { $outRoot } else { Join-Path $srcDir 'compressed' }
+            if ([IO.Path]::GetFullPath($dir).TrimEnd('\') -ieq $srcDir.TrimEnd('\')) { $dir = Join-Path $srcDir 'compressed' }
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            $dst = Join-Path $dir ($name + '.mp4')
+            if (Test-Path $dst) { $logq.Enqueue("S|$idx|Пропущен (уже есть)"); $logq.Enqueue("L|Пропущен (уже есть): $name.mp4"); $logq.Enqueue("F|$idx"); continue }
+        }
 
         $dur = 0.0
         if ($ffprobe) {
@@ -103,7 +119,7 @@ $workerText = {
                 'nvsimple' { $v = "$head -c:v h264_nvenc -preset p4 -cq $gpuCq" }
                 default    { $v = "$head -c:v libx264 -preset veryfast -crf $cpuCrf -threads $threads" }
             }
-            $argLine = "-y -hide_banner -loglevel error -nostats -progress pipe:1 $v $audio -movflags +faststart `"$dst`""
+            $argLine = "-y -hide_banner -loglevel error -nostats -progress pipe:1 $v $audio -metadata comment=VideoCompressor -movflags +faststart `"$dst`""
             $psi = New-Object System.Diagnostics.ProcessStartInfo
             $psi.FileName = $ffmpeg
             $psi.Arguments = $argLine
@@ -143,8 +159,30 @@ $workerText = {
             $a = [math]::Round((Get-Item -LiteralPath $p).Length / 1MB)
             $b = [math]::Round((Get-Item -LiteralPath $dst).Length / 1MB)
             $d = if ($a -gt 0) { [math]::Round(100 - $b * 100 / $a) } else { 0 }
-            $logq.Enqueue("S|$idx|Ужат ✔  $a → $b МБ (-$d%)")
-            $logq.Enqueue("L|✔ УЖАТ: $name.mp4   $a МБ → $b МБ (-$d%)  [$tag]")
+            $keep = $false
+            if ($replace) {
+                $lenA = (Get-Item -LiteralPath $p).Length; $lenB = (Get-Item -LiteralPath $dst).Length
+                try {
+                    if ($lenB -ge $lenA) {
+                        Remove-Item -LiteralPath $dst -Force -ErrorAction SilentlyContinue
+                        $keep = $true
+                    } else {
+                        Move-Item -LiteralPath $dst -Destination $final -Force -ErrorAction Stop
+                        if ($p -ine $final) { Remove-Item -LiteralPath $p -Force -ErrorAction Stop }
+                    }
+                } catch {
+                    $logq.Enqueue("L|✘ Не удалось заменить оригинал ($name): $($_.Exception.Message)")
+                    $logq.Enqueue("S|$idx|Ошибка замены"); $logq.Enqueue("F|$idx"); continue
+                }
+            }
+            if ($keep) {
+                $logq.Enqueue("S|$idx|Оставлен оригинал (ужатый не меньше)")
+                $logq.Enqueue("L|= Оставлен оригинал: $name (после сжатия не стало меньше)")
+            } else {
+                $what = if ($replace) { 'ЗАМЕНЁН' } else { 'УЖАТ' }
+                $logq.Enqueue("S|$idx|Ужат ✔  $a → $b МБ (-$d%)")
+                $logq.Enqueue("L|✔ ${what}: $name.mp4   $a МБ → $b МБ (-$d%)  [$tag]")
+            }
         } else {
             $logq.Enqueue("S|$idx|Ошибка")
             $logq.Enqueue("L|✘ Ошибка при сжатии: $name")
@@ -155,7 +193,7 @@ $workerText = {
 
 # ---------- Интерфейс ----------
 $form = New-Object System.Windows.Forms.Form
-$version = '1.0.1'
+$version = '1.0.2'
 $form.Text = "Video Compressor $version — GPU + CPU"
 $form.Size = New-Object System.Drawing.Size(940, 800)
 $form.StartPosition = 'CenterScreen'
@@ -189,13 +227,19 @@ function New-Lbl($text, $x, $y, $parent) {
     $l = New-Object System.Windows.Forms.Label; $l.Text = $text; $l.AutoSize = $true
     $l.Location = New-Object System.Drawing.Point($x, $y); $parent.Controls.Add($l); return $l
 }
-[void](New-Lbl 'Папка результата (пусто = "compressed" рядом с оригиналом):' 12 22 $gb)
+[void](New-Lbl 'Папка результата (пусто = "compressed"):' 12 22 $gb)
 $txtOut = New-Object System.Windows.Forms.TextBox
 $txtOut.Location = New-Object System.Drawing.Point(12, 42); $txtOut.Size = New-Object System.Drawing.Size(740, 24); $txtOut.Anchor = 'Top,Left,Right'
 $gb.Controls.Add($txtOut)
 $btnBrowse = New-Object System.Windows.Forms.Button
 $btnBrowse.Text = 'Обзор…'; $btnBrowse.Location = New-Object System.Drawing.Point(762, 40); $btnBrowse.Size = New-Object System.Drawing.Size(120, 28); $btnBrowse.Anchor = 'Top,Right'
 $gb.Controls.Add($btnBrowse)
+$chkReplace = New-Object System.Windows.Forms.CheckBox
+$chkReplace.Text = 'Заменять оригиналы (без папки compressed)'; $chkReplace.AutoSize = $true
+$chkReplace.ForeColor = [System.Drawing.Color]::Firebrick
+$chkReplace.Location = New-Object System.Drawing.Point(440, 20)
+$gb.Controls.Add($chkReplace)
+$chkReplace.Add_CheckedChanged({ $txtOut.Enabled = -not $chkReplace.Checked; $btnBrowse.Enabled = -not $chkReplace.Checked })
 
 function Row-Add($ctrl, [ref]$x, $y, $gap) {
     $ctrl.Location = New-Object System.Drawing.Point($x.Value, $y)
@@ -363,6 +407,10 @@ $timer.Start()
 
 $btnStart.Add_Click({
     if ($lv.Items.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show('Добавь видео (кнопка или перетащи файлы в список).'); return }
+    if ($chkReplace.Checked) {
+        $ans = [System.Windows.Forms.MessageBox]::Show("Оригиналы будут ЗАМЕНЕНЫ ужатыми файлами. Вернуть их потом нельзя.`n`nПродолжить?", 'Замена оригиналов', 'YesNo', 'Warning', 'Button2')
+        if ($ans -ne 'Yes') { return }
+    }
     Save-Settings
     $script:state.Cancel = $false; $script:state.Procs.Clear()
     $script:state.Skip.Clear(); $script:state.Started.Clear()
@@ -370,7 +418,7 @@ $btnStart.Add_Click({
     $n = 0
     for ($i = 0; $i -lt $lv.Items.Count; $i++) {
         $st = $lv.Items[$i].SubItems[2].Text
-        if ($st -like 'Ужат*') { continue }
+        if ($st -like 'Ужат*' -or $st -like 'Оставлен*') { continue }
         $lv.Items[$i].SubItems[2].Text = 'В очереди'
         $q.Enqueue([pscustomobject]@{ Path = [string]$lv.Items[$i].Tag }); $n++
     }
@@ -391,7 +439,7 @@ $btnStart.Add_Click({
         $rs = [runspacefactory]::CreateRunspace(); $rs.Open()
         $ps = [powershell]::Create(); $ps.Runspace = $rs
         [void]$ps.AddScript($workerText.ToString())
-        foreach ($a in @($q, $script:logq, $script:state, $mode, $ffmpeg, $ffprobe, $outRoot, ([int]$numGpu.Value + $bump), ([int]$numCrf.Value + $bump), [int]$numThr.Value, $preset, $scaleH, $fpsT)) { [void]$ps.AddArgument($a) }
+        foreach ($a in @($q, $script:logq, $script:state, $mode, $ffmpeg, $ffprobe, $outRoot, ([int]$numGpu.Value + $bump), ([int]$numCrf.Value + $bump), [int]$numThr.Value, $preset, $scaleH, $fpsT, [bool]$chkReplace.Checked)) { [void]$ps.AddArgument($a) }
         $script:jobs += [pscustomobject]@{ PS = $ps; RS = $rs; Handle = $ps.BeginInvoke() }
     }
 })
@@ -407,7 +455,7 @@ function Save-Settings {
         [pscustomobject]@{
             OutDir = $txtOut.Text; GpuCq = [int]$numGpu.Value; GpuJobs = [int]$numGpuJobs.Value; Turbo = $chkTurbo.Checked
             UseCpu = $chkCpu.Checked; CpuThreads = [int]$numThr.Value; CpuCrf = [int]$numCrf.Value
-            Super = $chkSuper.Checked; P720 = $chk720.Checked; Fps30 = $chk30.Checked
+            Super = $chkSuper.Checked; P720 = $chk720.Checked; Fps30 = $chk30.Checked; Replace = $chkReplace.Checked
         } | ConvertTo-Json | Set-Content -LiteralPath $settingsFile -Encoding UTF8
     } catch {}
 }
@@ -426,6 +474,7 @@ function Load-Settings {
         if ($null -ne $c.P720) { $chk720.Checked = [bool]$c.P720 }
         if ($null -ne $c.Fps30) { $chk30.Checked = [bool]$c.Fps30 }
         if ($null -ne $c.Super) { $chkSuper.Checked = [bool]$c.Super }
+        if ($null -ne $c.Replace) { $chkReplace.Checked = [bool]$c.Replace }
         $chk720.Enabled = $chkSuper.Checked; $chk30.Enabled = $chkSuper.Checked
     } catch {}
 }

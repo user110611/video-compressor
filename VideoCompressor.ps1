@@ -27,7 +27,14 @@ $workerText = {
     param($q, $logq, $state, $mode, $ffmpeg, $ffprobe, $outRoot, $gpuCq, $cpuCrf, $threads, $preset, $scaleH, $fpsT)
     $item = $null
     while (-not $state.Cancel -and $q.TryDequeue([ref]$item)) {
-        $idx = $item.Index; $p = $item.Path
+        $p = $item.Path; $idx = $p   # ключ строки в списке = путь к файлу
+        # файл убрали из очереди до старта - пропускаем; иначе помечаем как взятый в работу
+        $skip = $false
+        [System.Threading.Monitor]::Enter($state.Sync)
+        try {
+            if ($state.Skip.ContainsKey($p)) { $skip = $true } else { $state.Started[$p] = $true }
+        } finally { [System.Threading.Monitor]::Exit($state.Sync) }
+        if ($skip) { continue }
         $name   = [IO.Path]::GetFileNameWithoutExtension($p)
         $srcDir = [IO.Path]::GetDirectoryName($p)
         $dir = if ($outRoot) { $outRoot } else { Join-Path $srcDir 'compressed' }
@@ -148,7 +155,8 @@ $workerText = {
 
 # ---------- Интерфейс ----------
 $form = New-Object System.Windows.Forms.Form
-$form.Text = "Video Compressor — GPU + CPU"
+$version = '1.0.1'
+$form.Text = "Video Compressor $version — GPU + CPU"
 $form.Size = New-Object System.Drawing.Size(940, 800)
 $form.StartPosition = 'CenterScreen'
 $form.Font = New-Object System.Drawing.Font('Segoe UI', 9)
@@ -256,7 +264,14 @@ $form.Controls.Add($txtLog)
 $exts = '.mp4', '.mkv', '.mov', '.avi', '.webm', '.m4v', '.flv', '.ts'
 $script:running = $false
 $script:logq = New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]'
-$script:state = [hashtable]::Synchronized(@{ Cancel = $false; Procs = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList)) })
+$script:state = [hashtable]::Synchronized(@{
+    Cancel = $false
+    Procs  = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+    Sync   = New-Object object
+    Skip   = [hashtable]::Synchronized(@{})      # убранные из очереди до старта
+    Started = [hashtable]::Synchronized(@{})     # файлы, взятые в обработку
+})
+$script:rows = @{}                                # путь -> строка списка
 $script:jobs = @()
 $script:total = 0; $script:done = 0
 
@@ -276,6 +291,30 @@ function Add-Files($paths) {
         [void]$li.SubItems.Add("$mb МБ"); [void]$li.SubItems.Add('В очереди')
         $li.Tag = $p
         [void]$lv.Items.Add($li)
+        $script:rows[[string]$p] = $li
+    }
+}
+
+# Убрать выбранные: из очереди можно и во время работы, пока файл ещё не взят в обработку
+function Remove-Selected {
+    foreach ($i in @($lv.SelectedItems)) {
+        $p = [string]$i.Tag
+        $st = $i.SubItems[2].Text
+        if ($script:running -and $st -like 'В очереди*') {
+            $ok = $false
+            [System.Threading.Monitor]::Enter($script:state.Sync)
+            try {
+                if (-not $script:state.Started.ContainsKey($p)) { $script:state.Skip[$p] = $true; $ok = $true }
+            } finally { [System.Threading.Monitor]::Exit($script:state.Sync) }
+            if (-not $ok) { Log "Уже обрабатывается, не убрать: $($i.Text) (остановить - кнопка Стоп)"; continue }
+            $script:total--
+            $bar.Maximum = [math]::Max(1, $script:total)
+        } elseif ($script:running -and $script:state.Started.ContainsKey($p) -and $st -match '^\[(GPU|CPU)\]|^Обработка') {
+            Log "Уже обрабатывается, не убрать: $($i.Text) (остановить - кнопка Стоп)"
+            continue
+        }
+        $script:rows.Remove($p)
+        $lv.Items.Remove($i)
     }
 }
 
@@ -285,8 +324,9 @@ $btnAdd.Add_Click({
     $dlg.Filter = 'Видео|*.mp4;*.mkv;*.mov;*.avi;*.webm;*.m4v;*.flv;*.ts|Все файлы|*.*'
     if ($dlg.ShowDialog() -eq 'OK') { Add-Files $dlg.FileNames }
 })
-$btnRemove.Add_Click({ if (-not $script:running) { foreach ($i in @($lv.SelectedItems)) { $lv.Items.Remove($i) } } })
-$btnClear.Add_Click({ if (-not $script:running) { $lv.Items.Clear() } })
+$btnRemove.Add_Click({ Remove-Selected })
+$lv.Add_KeyDown({ if ($_.KeyCode -eq 'Delete') { Remove-Selected } })
+$btnClear.Add_Click({ if (-not $script:running) { $lv.Items.Clear(); $script:rows.Clear() } })
 $btnBrowse.Add_Click({
     $fb = New-Object System.Windows.Forms.FolderBrowserDialog
     if ($fb.ShowDialog() -eq 'OK') { $txtOut.Text = $fb.SelectedPath }
@@ -297,7 +337,7 @@ $lv.Add_DragDrop({ Add-Files ($_.Data.GetData([Windows.Forms.DataFormats]::FileD
 function Set-Running($r) {
     $script:running = $r
     $btnStart.Enabled = -not $r; $btnStop.Enabled = $r
-    $btnAdd.Enabled = -not $r; $btnRemove.Enabled = -not $r; $btnClear.Enabled = -not $r
+    $btnAdd.Enabled = -not $r; $btnClear.Enabled = -not $r   # "Убрать выбранные" работает и во время сжатия
 }
 
 $timer = New-Object System.Windows.Forms.Timer
@@ -307,8 +347,8 @@ $timer.Add_Tick({
     while ($script:logq.TryDequeue([ref]$m)) {
         $parts = $m.Split('|', 3)
         switch ($parts[0]) {
-            'L' { Log $parts[1] }
-            'S' { $lv.Items[[int]$parts[1]].SubItems[2].Text = $parts[2] }
+            'L' { Log $m.Substring(2) }
+            'S' { $row = $script:rows[$parts[1]]; if ($row) { $row.SubItems[2].Text = $parts[2] } }
             'F' { $script:done++; $bar.Value = [math]::Min($bar.Maximum, $script:done) }
         }
     }
@@ -325,13 +365,14 @@ $btnStart.Add_Click({
     if ($lv.Items.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show('Добавь видео (кнопка или перетащи файлы в список).'); return }
     Save-Settings
     $script:state.Cancel = $false; $script:state.Procs.Clear()
+    $script:state.Skip.Clear(); $script:state.Started.Clear()
     $q = New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]'
     $n = 0
     for ($i = 0; $i -lt $lv.Items.Count; $i++) {
         $st = $lv.Items[$i].SubItems[2].Text
         if ($st -like 'Ужат*') { continue }
         $lv.Items[$i].SubItems[2].Text = 'В очереди'
-        $q.Enqueue([pscustomobject]@{ Index = $i; Path = [string]$lv.Items[$i].Tag }); $n++
+        $q.Enqueue([pscustomobject]@{ Path = [string]$lv.Items[$i].Tag }); $n++
     }
     if ($n -eq 0) { Log 'Нечего сжимать - все файлы уже ужаты.'; return }
     $script:total = $n; $script:done = 0
